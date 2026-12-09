@@ -1,0 +1,8 @@
+source,id,post,timestamp,amount,method
+robot,1,R1,2026-12-07T09:00:00,8400,card
+robot,2,R2,2026-12-07T10:00:00,7200,card
+wbs,1,S1,2026-12-07T11:00:00,3500,qr
+wbs,2,S2,2026-12-07T12:00:00,4100,cash
+wbs,3,S3,2026-12-07T19:59:59,3800,card
+wbs,4,S3,2026-12-07T20:00:00,500,card
+robot,3,R1,2026-12-07T07:59:59,1000,cash
