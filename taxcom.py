@@ -2,6 +2,8 @@ import json
 import os
 import re
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timedelta
 
 import httpx
@@ -189,7 +191,11 @@ class TaxcomClient:
             )
         self.timeout = timeout
         self._session_token = None
-        client_kwargs = {'timeout': timeout}
+        self._auth_lock = threading.Lock()
+        client_kwargs = {
+            'timeout': timeout,
+            'limits': httpx.Limits(max_connections=12, max_keepalive_connections=12),
+        }
         effective_proxy = proxy if proxy is not None else cfg['proxy']
         if effective_proxy:
             client_kwargs['proxy'] = effective_proxy
@@ -212,35 +218,38 @@ class TaxcomClient:
             'Accept': 'application/json',
         }
         if with_session:
-            if not self._session_token:
-                self.authenticate()
-            headers['Session-Token'] = self._session_token
+            token = self._session_token
+            if not token:
+                token = self.authenticate()
+            headers['Session-Token'] = token
         return headers
 
-    def authenticate(self):
-        url = f'{self.base_url}/Login'
-        headers = {
-            'Integrator-ID': self.integrator_id,
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-        }
-        body = {'login': self.login_name, 'password': self.password}
-        resp = self._client.post(url, headers=headers, json=body)
-        if resp.status_code != 200:
-            raise TaxcomError(f'Ошибка авторизации Такском (HTTP {resp.status_code}): {resp.text[:400]}')
-        data = resp.json()
-        token = data.get('sessionToken') or data.get('Session-Token') or data.get('token')
-        if not token:
-            raise TaxcomError(f'Такском не вернул sessionToken. Ключи ответа: {list(data.keys())}')
-        self._session_token = token
-        return token
+    def authenticate(self, force=False):
+        with self._auth_lock:
+            if self._session_token and not force:
+                return self._session_token
+            url = f'{self.base_url}/Login'
+            headers = {
+                'Integrator-ID': self.integrator_id,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+            }
+            body = {'login': self.login_name, 'password': self.password}
+            resp = self._client.post(url, headers=headers, json=body)
+            if resp.status_code != 200:
+                raise TaxcomError(f'Ошибка авторизации Такском (HTTP {resp.status_code}): {resp.text[:400]}')
+            data = resp.json()
+            token = data.get('sessionToken') or data.get('Session-Token') or data.get('token')
+            if not token:
+                raise TaxcomError(f'Такском не вернул sessionToken. Ключи ответа: {list(data.keys())}')
+            self._session_token = token
+            return token
 
     def _get(self, path, params=None, retry_auth=True):
         url = f'{self.base_url}{path}'
         resp = self._client.get(url, headers=self._base_headers(with_session=True), params=params)
         if resp.status_code == 401 and retry_auth:
-            self._session_token = None
-            self.authenticate()
+            self.authenticate(force=True)
             resp = self._client.get(url, headers=self._base_headers(with_session=True), params=params)
         if resp.status_code != 200:
             raise TaxcomError(f'GET {path} вернул HTTP {resp.status_code}: {resp.text[:400]}')
@@ -352,6 +361,9 @@ def sync_taxcom(days=3, start_day=None, end_day=None, client=None):
 
         # Первый проход: собираем чеки из Такском (сетевые запросы вне транзакции SQLite)
         raw_entries = []
+        missing_self_docs = []  # (fn, fd) для дневных чеков МСО, которых ещё нет в кэше
+        missing_self_seen = set()
+
         for kkt in kkts:
             fn = str(kkt.get('fnFactoryNumber') or kkt.get('fn') or kkt.get('fnNumber')).strip()
             kkt_name = kkt.get('name') or ''
@@ -383,19 +395,27 @@ def sync_taxcom(days=3, start_day=None, end_day=None, client=None):
                         skipped_non_cash += 1
                         continue
 
-                    automate_code = None
-                    if role == 'SELF':
-                        if (fn, fd) in cached_automates:
-                            automate_code = cached_automates[(fn, fd)]
-                        else:
-                            info = cli.get_document_info(fn, fd)
-                            doc_info_calls += 1
-                            inner = info.get('document') if isinstance(info, dict) else {}
-                            automate_code = str((inner or {}).get('1036') or '').strip().lower()
-                            cached_automates[(fn, fd)] = automate_code
-                            new_cache_entries.append((fn, fd, automate_code))
+                    in_shift = dt_time(8, 0) <= dt_val.time() < dt_time(20, 0)
+                    if role == 'SELF' and in_shift and (fn, fd) not in cached_automates and (fn, fd) not in missing_self_seen:
+                        missing_self_seen.add((fn, fd))
+                        missing_self_docs.append((fn, fd))
 
-                    raw_entries.append((fn, fd, role, automate_code, dt_val, sign, cash_kop, ecash_kop))
+                    raw_entries.append((fn, fd, role, dt_val, sign, cash_kop, ecash_kop))
+
+        # Параллельно догружаем тег 1036 (номер поста МСО) только для новых дневных чеков общей кассы
+        if missing_self_docs:
+            def _fetch_automate(pair):
+                _fn, _fd = pair
+                info = cli.get_document_info(_fn, _fd)
+                inner = info.get('document') if isinstance(info, dict) else {}
+                return _fn, _fd, str((inner or {}).get('1036') or '').strip().lower()
+
+            workers = min(8, len(missing_self_docs))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _fn, _fd, automate_code in pool.map(_fetch_automate, missing_self_docs):
+                    doc_info_calls += 1
+                    cached_automates[(_fn, _fd)] = automate_code
+                    new_cache_entries.append((_fn, _fd, automate_code))
 
         # Второй проход: атомарная запись в SQLite
         new_count = 0
@@ -413,7 +433,8 @@ def sync_taxcom(days=3, start_day=None, end_day=None, client=None):
                     (fn, fd, automate_code),
                 )
 
-            for fn, fd, role, automate_code, dt_val, sign, cash_kop, ecash_kop in raw_entries:
+            for fn, fd, role, dt_val, sign, cash_kop, ecash_kop in raw_entries:
+                automate_code = cached_automates.get((fn, fd), '') if role == 'SELF' else None
                 post = _resolve_automate_post(conn, automate_code, cfg['automate_map']) if role == 'SELF' else role
                 in_shift = dt_time(8, 0) <= dt_val.time() < dt_time(20, 0)
                 day_iso = dt_val.date().isoformat()

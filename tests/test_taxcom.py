@@ -116,9 +116,9 @@ class TaxcomIntegrationTestCase(unittest.TestCase):
         self.assertEqual(res1['in_shift'], 6)
         self.assertEqual(res1['night'], 1)
         self.assertEqual(res1['refunds'], 1)
-        # DocumentInfo запрашивается ТОЛЬКО для 3 чеков общей кассы МСО, но НЕ для R1/R2
-        self.assertEqual(res1['doc_info_calls'], 3)
-        self.assertEqual(len(client.doc_info_calls), 3)
+        # DocumentInfo запрашивается ТОЛЬКО для 2 дневных чеков общей кассы МСО (ночной и R1/R2 пропускаются)
+        self.assertEqual(res1['doc_info_calls'], 2)
+        self.assertEqual(len(client.doc_info_calls), 2)
 
         rep = app.report('2026-12-16')
         # В смену 08:00–20:00: R1 = 300-100 = 200 ₽, R2 = 200+400 = 600 ₽, МСО = 150+250 = 400 ₽ -> Итого 1200 ₽
@@ -136,7 +136,7 @@ class TaxcomIntegrationTestCase(unittest.TestCase):
         res2 = taxcom.sync_taxcom(start_day='2026-12-16', end_day='2026-12-16', client=client)
         self.assertEqual(res2['new_payments'], 0)
         self.assertEqual(res2['doc_info_calls'], 0)
-        self.assertEqual(len(client.doc_info_calls), 3)
+        self.assertEqual(len(client.doc_info_calls), 2)
 
         # Переопределение TAXCOM_AUTOMATE_MAP обновляет посты S1/S2 без повторных вызовов DocumentInfo
         os.environ['TAXCOM_AUTOMATE_MAP'] = 'd3be:S2,9ec9:S3'
