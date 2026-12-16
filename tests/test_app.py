@@ -268,7 +268,9 @@ class CarwashMvpTestCase(unittest.TestCase):
             tg_app = bot.build_application(token='123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11')
             self.assertIsNotNone(tg_app.job_queue)
             jobs = tg_app.job_queue.jobs()
-            self.assertEqual(len(jobs), 1)
+            job_names = {j.name for j in jobs}
+            self.assertIn('daily_job', job_names)
+            self.assertIn('taxcom_sync_job', job_names)
         finally:
             os.environ.pop('OWNER_CHAT_ID', None)
 

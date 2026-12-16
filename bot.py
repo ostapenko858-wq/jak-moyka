@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 import time as time_mod
@@ -27,10 +28,12 @@ from app import (
     shift,
     unshift,
 )
+from taxcom import format_sync_summary, is_taxcom_configured, sync_taxcom
 
 load_dotenv()
 
 BTN_TODAY = '📊 Сегодня'
+BTN_SYNC = '🔄 Обновить ОФД'
 BTN_EMPLOYEES = '👷 Сотрудники'
 BTN_EXCEL = '📥 Excel за период'
 BTN_USERS = '👥 Доступ'
@@ -38,6 +41,15 @@ BTN_HELP = 'ℹ️ Помощь'
 
 _ACCESS_REQUEST_COOLDOWN = {}  # chat_id -> monotonic timestamp
 _PENDING_USER_LABELS = {}  # chat_id -> suggested display label
+_TAXCOM_SYNC_LOCK = None
+
+
+async def _run_taxcom_sync_locked(days=3, start_day=None, end_day=None):
+    global _TAXCOM_SYNC_LOCK
+    if _TAXCOM_SYNC_LOCK is None:
+        _TAXCOM_SYNC_LOCK = asyncio.Lock()
+    async with _TAXCOM_SYNC_LOCK:
+        return await asyncio.to_thread(sync_taxcom, days=days, start_day=start_day, end_day=end_day)
 
 
 def _admin_chat_ids():
@@ -84,7 +96,7 @@ def _main_menu(is_admin=False):
     ]
     return ReplyKeyboardMarkup(
         [
-            [KeyboardButton(BTN_TODAY), KeyboardButton(BTN_EMPLOYEES)],
+            [KeyboardButton(BTN_TODAY), KeyboardButton(BTN_SYNC), KeyboardButton(BTN_EMPLOYEES)],
             bottom_row,
         ],
         resize_keyboard=True,
@@ -177,6 +189,7 @@ def _welcome_text(is_admin=False):
         'Формула: 2 000 ₽ (несгораемая ставка) + 8% от выручки смены.\n\n'
         'Команды:\n'
         '/today — отчёт и зарплата за сегодня\n'
+        '/sync [дней] — загрузить свежие чеки из Такском-ОФД (по умолчанию за 3 дня; автосбор каждые 30 мин)\n'
         '/report YYYY-MM-DD — отчёт за выбранную дату\n'
         '/employees — список сотрудников и быстрые кнопки смен\n'
         '/add_employee Имя — добавить сотрудника (1-го или 2-го сменщика)\n'
@@ -512,6 +525,54 @@ async def excel_cmd(update, context):
     await msg.reply_document(doc, filename=f'report_{a}_{b}.xlsx')
 
 
+async def sync_cmd(update, context):
+    msg = update.effective_message
+    if not msg or not _is_owner(update):
+        return
+    if not is_taxcom_configured():
+        await msg.reply_text(
+            '⚠️ Такском-ОФД не настроен. Укажите TAXCOM_INTEGRATOR_ID, TAXCOM_LOGIN и TAXCOM_PASSWORD в .env.',
+            reply_markup=_menu_for(update),
+        )
+        return
+    args = context.args or []
+    days = 3
+    start_day = None
+    end_day = None
+    try:
+        if len(args) == 1:
+            if _is_iso_date(args[0]):
+                start_day = end_day = args[0]
+            else:
+                days = max(1, min(62, int(args[0])))
+        elif len(args) == 2:
+            if not (_is_iso_date(args[0]) and _is_iso_date(args[1])):
+                raise ValueError('Invalid dates')
+            start_day, end_day = args[0], args[1]
+        elif len(args) > 2:
+            raise ValueError('Too many args')
+    except ValueError:
+        await msg.reply_text(
+            'Формат:\n'
+            '/sync — синхронизировать последние 3 дня\n'
+            '/sync 15 — за последние 15 дней\n'
+            '/sync 2026-12-01 2026-12-15 — за выбранный период',
+            reply_markup=_menu_for(update),
+        )
+        return
+
+    status_msg = await msg.reply_text('⏳ Загружаю чеки из Такском-ОФД...')
+    try:
+        res = await _run_taxcom_sync_locked(days=days, start_day=start_day, end_day=end_day)
+    except Exception as exc:
+        await status_msg.edit_text(f'❌ Ошибка синхронизации с Такском-ОФД:\n{exc}')
+        return
+
+    today_str = str(datetime.now(TZ).date())
+    text = format_sync_summary(res) + '\n\n' + daily_text(report(today_str))
+    await status_msg.edit_text(text)
+
+
 async def menu_text_handler(update, context):
     msg = update.effective_message
     if not msg or not _is_owner(update):
@@ -519,6 +580,9 @@ async def menu_text_handler(update, context):
     txt = (msg.text or '').strip()
     if txt == BTN_TODAY:
         await today_cmd(update, context)
+    elif txt == BTN_SYNC:
+        context.args = []
+        await sync_cmd(update, context)
     elif txt == BTN_EMPLOYEES:
         await employees_cmd(update, context)
     elif txt == BTN_EXCEL:
@@ -580,12 +644,33 @@ async def file_upload_handler(update, context):
     await msg.reply_text('\n'.join(lines), reply_markup=_menu_for(update))
 
 
+async def taxcom_sync_job(context):
+    if not is_taxcom_configured():
+        return
+    try:
+        res = await _run_taxcom_sync_locked(days=2)
+        print(
+            f"Автосинхронизация Такском OK: чеков={res['receipts_seen']}, новых оплат={res['new_payments']}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f'Ошибка автосинхронизации Такском: {exc}', flush=True)
+
+
 async def daily_job(context):
     recipients = _authorized_chat_ids()
     if not recipients:
         return
+    sync_warning = ''
+    if is_taxcom_configured():
+        try:
+            await _run_taxcom_sync_locked(days=2)
+        except Exception as exc:
+            print(f'Ошибка синхронизации Такском перед ежедневным отчётом: {exc}', flush=True)
+            sync_warning = f'\n\n⚠️ Не удалось обновить чеки из Такском перед отчётом: {exc}'
+
     d = datetime.now(TZ).date()
-    day_msg = daily_text(report(str(d)))
+    day_msg = daily_text(report(str(d))) + sync_warning
     is_payday = d.day == 15 or (d + timedelta(days=1)).month != d.month
     start_s = str(d.replace(day=1 if d.day == 15 else 16))
     end_s = str(d)
@@ -608,11 +693,12 @@ async def daily_job(context):
 
 BOT_TITLE = 'Автомойка • Учёт смен и ЗП'
 BOT_SHORT_DESC = (
-    'Автоматический учёт смен автомойки (RobotCarWash + WBS) и расчёт зарплаты сотрудников: дневные сводки и Excel.'
+    'Автоматический учёт смен автомойки (Такском-ОФД: RobotCarWash + WBS) и расчёт зарплаты сотрудников.'
 )
 BOT_DESCRIPTION = (
     '🚘 Автоматизированный учёт смен и расчёт ЗП автомойки\n\n'
     '• Комплекс: 2 робота RobotCarWash (R1, R2) и 3 поста WBS Group (S1–S3)\n'
+    '• Источник данных: автоматический сбор чеков из Такском-ОФД каждые 30 мин\n'
     '• Рабочая смена: 08:00–20:00 МСК\n'
     '• Расчёт ЗП: 2 000 ₽ за смену + 8% от выручки смены\n'
     '• Ежедневный отчёт в 20:15 и сводный Excel каждые полмесяца\n\n'
@@ -620,6 +706,7 @@ BOT_DESCRIPTION = (
 )
 BOT_COMMANDS = [
     BotCommand('today', 'Отчёт и зарплата за сегодня'),
+    BotCommand('sync', 'Загрузить свежие чеки из Такском-ОФД'),
     BotCommand('excel', 'Накопительный Excel за период'),
     BotCommand('employees', 'Сотрудники и переключение смен'),
     BotCommand('users', 'Управление доступом пользователей'),
@@ -640,7 +727,7 @@ def build_application(token=None):
     load_dotenv()
     bot_token = token or os.environ['BOT_TOKEN']
     _admin_chat_ids()  # Валидируем формат OWNER_CHAT_ID, если он задан
-    tg_app = (
+    builder = (
         Application.builder()
         .token(bot_token)
         .connect_timeout(30.0)
@@ -649,14 +736,18 @@ def build_application(token=None):
         .get_updates_connect_timeout(30.0)
         .get_updates_read_timeout(45.0)
         .post_init(_post_init)
-        .build()
     )
+    tg_proxy = (os.getenv('TELEGRAM_PROXY') or '').strip()
+    if tg_proxy:
+        builder = builder.proxy(tg_proxy).get_updates_proxy(tg_proxy)
+    tg_app = builder.build()
     tg_app.add_handler(CommandHandler(['start', 'help'], start_cmd))
     tg_app.add_handler(CommandHandler('id', id_cmd))
     tg_app.add_handler(CommandHandler('users', users_cmd))
     tg_app.add_handler(CommandHandler('add_user', add_user_cmd))
     tg_app.add_handler(CommandHandler('remove_user', remove_user_cmd))
     tg_app.add_handler(CommandHandler('today', today_cmd))
+    tg_app.add_handler(CommandHandler('sync', sync_cmd))
     tg_app.add_handler(CommandHandler('report', report_cmd))
     tg_app.add_handler(CommandHandler('employees', employees_cmd))
     tg_app.add_handler(CommandHandler('add_employee', add_employee_cmd))
@@ -670,6 +761,9 @@ def build_application(token=None):
     tg_app.add_handler(MessageHandler(filters.Document.ALL, file_upload_handler))
     tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_text_handler))
     tg_app.job_queue.run_daily(daily_job, time(20, 15, tzinfo=TZ))
+    sync_interval = int(os.getenv('TAXCOM_SYNC_INTERVAL_SECONDS', '1800') or '1800')
+    if sync_interval > 0:
+        tg_app.job_queue.run_repeating(taxcom_sync_job, interval=sync_interval, first=15)
     return tg_app
 
 
