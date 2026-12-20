@@ -1,6 +1,11 @@
+import asyncio
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
 
 import app
 import bot
@@ -156,6 +161,83 @@ class TaxcomIntegrationTestCase(unittest.TestCase):
         tg_app = bot.build_application(token='123456:TESTTOKEN')
         jobs = tg_app.job_queue.jobs()
         self.assertGreaterEqual(len(jobs), 2)
+
+    def test_taxcom_client_retries_on_timeout_and_503(self):
+        attempts = {'count': 0}
+
+        def handler(request):
+            attempts['count'] += 1
+            if attempts['count'] == 1:
+                raise httpx.ReadTimeout('The read operation timed out', request=request)
+            if attempts['count'] == 2:
+                return httpx.Response(503, text='Service Unavailable', request=request)
+            if request.url.path.endswith('/Login'):
+                return httpx.Response(200, json={'sessionToken': 'tok-123'}, request=request)
+            return httpx.Response(200, json={'records': []}, request=request)
+
+        cli = taxcom.TaxcomClient(
+            integrator_id='id',
+            login='user',
+            password='pwd',
+            retries=3,
+            retry_backoff=0.0,
+        )
+        cli._client.close()
+        cli._client = httpx.Client(transport=httpx.MockTransport(handler))
+        try:
+            token = cli.authenticate()
+            self.assertEqual(token, 'tok-123')
+            self.assertEqual(attempts['count'], 3)
+        finally:
+            cli.close()
+
+    def test_daily_sync_retry_sends_updated_report_when_receipts_arrive(self):
+        app.set_default_employee('Иван', since_day='2026-12-01')
+        app.add_bot_user(111222, 'Владелец')
+        day_str = '2026-12-20'
+
+        # На момент 20:15 в базе только один чек на 1000 ₽
+        with app.db() as conn:
+            app._insert_payment(conn, 'taxcom', 'fn1:1:card', 'R1', f'{day_str}T12:00:00+03:00', 100_000, 'card')
+        before_rep = app.report(day_str)
+
+        async def fake_sync_adds_receipt(days=2, start_day=None, end_day=None):
+            with app.db() as conn:
+                app._insert_payment(conn, 'taxcom', 'fn1:2:card', 'R2', f'{day_str}T19:50:00+03:00', 112_500, 'card')
+            return {'new_payments': 1}
+
+        sent_messages = []
+
+        async def fake_send_message(chat_id, text):
+            sent_messages.append((chat_id, text))
+
+        fake_context = SimpleNamespace(
+            bot=SimpleNamespace(send_message=fake_send_message, send_document=AsyncMock()),
+            job=SimpleNamespace(
+                data={
+                    'day': day_str,
+                    'prev_total': before_rep['total'],
+                    'prev_pay': before_rep['pay'],
+                    'is_payday': False,
+                    'start_s': '2026-12-16',
+                    'end_s': day_str,
+                    'attempt': 0,
+                }
+            ),
+            job_queue=SimpleNamespace(run_once=lambda *a, **kw: None),
+        )
+
+        with patch.object(bot, '_admin_chat_ids', return_value=[]), \
+             patch.object(bot, 'is_taxcom_configured', return_value=True), \
+             patch.object(bot, '_run_taxcom_sync_locked', side_effect=fake_sync_adds_receipt):
+            asyncio.run(bot._daily_sync_retry_job(fake_context))
+
+        self.assertEqual(len(sent_messages), 1)
+        cid, text = sent_messages[0]
+        self.assertEqual(cid, 111222)
+        self.assertIn('уточнённый отчёт', text)
+        # Выручка выросла на 1125 ₽ -> ЗП выросла на 90 ₽ (с 2080 до 2170 ₽)
+        self.assertIn('2 170.00', text)
 
 
 if __name__ == '__main__':

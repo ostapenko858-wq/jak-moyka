@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timedelta
 
@@ -13,6 +14,7 @@ from app import POSTS, TZ, _insert_payment, daily_text, db, load_dotenv, report
 DEFAULT_BASE_URL = 'https://api-lk-ofd.taxcom.ru/API/v2'
 TAXCOM_SOURCE = 'taxcom'
 SELF_POSTS = ('S1', 'S2', 'S3')
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 # Дефолтная привязка ФН комплекса (можно переопределить через TAXCOM_FN_POST_MAP в .env)
 DEFAULT_FN_POST_MAP = {
@@ -179,7 +181,17 @@ def _receipt_sign(doc):
 class TaxcomClient:
     """Клиент API v2 Такском-ОФД (https://api-lk-ofd.taxcom.ru/API/v2)."""
 
-    def __init__(self, integrator_id=None, login=None, password=None, base_url=None, timeout=30.0, proxy=None):
+    def __init__(
+        self,
+        integrator_id=None,
+        login=None,
+        password=None,
+        base_url=None,
+        timeout=60.0,
+        proxy=None,
+        retries=3,
+        retry_backoff=2.0,
+    ):
         cfg = load_taxcom_config()
         self.base_url = (base_url or cfg['base_url']).rstrip('/')
         self.integrator_id = (integrator_id or cfg['integrator_id']).strip()
@@ -190,10 +202,13 @@ class TaxcomClient:
                 'Не заданы настройки Такском в .env (TAXCOM_INTEGRATOR_ID, TAXCOM_LOGIN, TAXCOM_PASSWORD)'
             )
         self.timeout = timeout
+        self.retries = max(0, int(retries))
+        self.retry_backoff = max(0.0, float(retry_backoff))
         self._session_token = None
         self._auth_lock = threading.Lock()
+        http_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout, connect=min(20.0, float(timeout)))
         client_kwargs = {
-            'timeout': timeout,
+            'timeout': http_timeout,
             'limits': httpx.Limits(max_connections=12, max_keepalive_connections=12),
         }
         effective_proxy = proxy if proxy is not None else cfg['proxy']
@@ -202,6 +217,29 @@ class TaxcomClient:
         elif cfg['direct']:
             client_kwargs['trust_env'] = False
         self._client = httpx.Client(**client_kwargs)
+
+    def _request(self, method, url, **kwargs):
+        last_exc = None
+        for attempt in range(self.retries + 1):
+            try:
+                resp = self._client.request(method, url, **kwargs)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt < self.retries:
+                    delay = self.retry_backoff * (2 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
+            if resp.status_code in RETRYABLE_STATUS_CODES and attempt < self.retries:
+                delay = self.retry_backoff * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            return resp
+        if last_exc is not None:
+            raise last_exc
+        raise TaxcomError(f'Не удалось выполнить {method} {url}')
 
     def close(self):
         self._client.close()
@@ -235,7 +273,7 @@ class TaxcomClient:
                 'Accept': 'application/json',
             }
             body = {'login': self.login_name, 'password': self.password}
-            resp = self._client.post(url, headers=headers, json=body)
+            resp = self._request('POST', url, headers=headers, json=body)
             if resp.status_code != 200:
                 raise TaxcomError(f'Ошибка авторизации Такском (HTTP {resp.status_code}): {resp.text[:400]}')
             data = resp.json()
@@ -247,10 +285,10 @@ class TaxcomClient:
 
     def _get(self, path, params=None, retry_auth=True):
         url = f'{self.base_url}{path}'
-        resp = self._client.get(url, headers=self._base_headers(with_session=True), params=params)
+        resp = self._request('GET', url, headers=self._base_headers(with_session=True), params=params)
         if resp.status_code == 401 and retry_auth:
             self.authenticate(force=True)
-            resp = self._client.get(url, headers=self._base_headers(with_session=True), params=params)
+            resp = self._request('GET', url, headers=self._base_headers(with_session=True), params=params)
         if resp.status_code != 200:
             raise TaxcomError(f'GET {path} вернул HTTP {resp.status_code}: {resp.text[:400]}')
         return resp.json()
@@ -410,7 +448,7 @@ def sync_taxcom(days=3, start_day=None, end_day=None, client=None):
                 inner = info.get('document') if isinstance(info, dict) else {}
                 return _fn, _fd, str((inner or {}).get('1036') or '').strip().lower()
 
-            workers = min(8, len(missing_self_docs))
+            workers = min(4, len(missing_self_docs))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for _fn, _fd, automate_code in pool.map(_fetch_automate, missing_self_docs):
                     doc_info_calls += 1

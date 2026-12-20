@@ -657,23 +657,112 @@ async def taxcom_sync_job(context):
         print(f'Ошибка автосинхронизации Такском: {exc}', flush=True)
 
 
+_DAILY_RETRY_DELAYS = (300, 600, 900, 1800)  # 5, 10, 15, 30 мин
+
+
+async def _sync_with_retry(days=2, attempts=2, delay_seconds=20.0):
+    last_exc = None
+    for idx in range(max(1, attempts)):
+        try:
+            return await _run_taxcom_sync_locked(days=days)
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts and delay_seconds > 0:
+                await asyncio.sleep(delay_seconds)
+    raise last_exc
+
+
+async def _daily_sync_retry_job(context):
+    job = getattr(context, 'job', None)
+    data = dict(getattr(job, 'data', None) or {})
+    day_str = data.get('day')
+    if not day_str:
+        return
+    attempt = int(data.get('attempt', 0))
+    recipients = _authorized_chat_ids()
+    if not recipients or not is_taxcom_configured():
+        return
+
+    try:
+        await _run_taxcom_sync_locked(days=2)
+    except Exception as exc:
+        print(f'Отложенная дозагрузка Такском за {day_str} (попытка {attempt + 1}) не удалась: {exc}', flush=True)
+        next_attempt = attempt + 1
+        if next_attempt < len(_DAILY_RETRY_DELAYS) and getattr(context, 'job_queue', None):
+            next_data = dict(data, attempt=next_attempt)
+            context.job_queue.run_once(
+                _daily_sync_retry_job,
+                when=_DAILY_RETRY_DELAYS[next_attempt],
+                data=next_data,
+                name=f'daily_sync_retry_{day_str}',
+            )
+        return
+
+    new_rep = report(day_str)
+    prev_total = data.get('prev_total')
+    prev_pay = data.get('prev_pay')
+    changed = (new_rep['total'] != prev_total) or (new_rep['pay'] != prev_pay)
+    is_payday = bool(data.get('is_payday'))
+    start_s = data.get('start_s')
+    end_s = data.get('end_s')
+
+    if changed:
+        msg_text = (
+            f'✅ Связь с Такском-ОФД восстановлена — уточнённый отчёт за {day_str} (догружены последние чеки):\n\n'
+            + daily_text(new_rep)
+        )
+        reports = period(start_s, end_s) if (is_payday and start_s and end_s) else None
+        summary_msg = (
+            f'✅ Обновлённый итог за период {start_s} — {end_s} после дозагрузки чеков:\n\n'
+            + period_summary_text(start_s, end_s, reports)
+            if reports is not None
+            else None
+        )
+    else:
+        msg_text = (
+            f'✅ Связь с Такском-ОФД восстановлена. Новых чеков за смену {day_str} не поступило — '
+            f'предыдущий отчёт актуален.'
+        )
+        summary_msg = None
+
+    for chat_id in recipients:
+        try:
+            await context.bot.send_message(chat_id, msg_text)
+            if changed and summary_msg is not None:
+                await context.bot.send_message(chat_id, summary_msg)
+                await context.bot.send_document(
+                    chat_id,
+                    export(start_s, end_s),
+                    filename=f'period_{start_s}_{end_s}.xlsx',
+                )
+        except Exception as exc:
+            print(f'Ошибка отправки уточнённого отчёта пользователю {chat_id}: {exc}', flush=True)
+
+
 async def daily_job(context):
     recipients = _authorized_chat_ids()
     if not recipients:
         return
     sync_warning = ''
+    sync_failed = False
     if is_taxcom_configured():
         try:
-            await _run_taxcom_sync_locked(days=2)
+            await _sync_with_retry(days=2, attempts=2, delay_seconds=20.0)
         except Exception as exc:
+            sync_failed = True
             print(f'Ошибка синхронизации Такском перед ежедневным отчётом: {exc}', flush=True)
-            sync_warning = f'\n\n⚠️ Не удалось обновить чеки из Такском перед отчётом: {exc}'
+            sync_warning = (
+                f'\n\n⚠️ Не удалось обновить чеки из Такском перед отчётом: {exc}\n'
+                f'Бот автоматически повторит дозагрузку и пришлёт уточнённый отчёт, как только Такском ответит.'
+            )
 
     d = datetime.now(TZ).date()
-    day_msg = daily_text(report(str(d))) + sync_warning
+    day_str = str(d)
+    rep = report(day_str)
+    day_msg = daily_text(rep) + sync_warning
     is_payday = d.day == 15 or (d + timedelta(days=1)).month != d.month
     start_s = str(d.replace(day=1 if d.day == 15 else 16))
-    end_s = str(d)
+    end_s = day_str
     reports = period(start_s, end_s) if is_payday else None
     summary_msg = period_summary_text(start_s, end_s, reports) if is_payday else None
 
@@ -689,6 +778,22 @@ async def daily_job(context):
                 )
         except Exception as exc:
             print(f'Ошибка отправки автоотчёта пользователю {chat_id}: {exc}', flush=True)
+
+    if sync_failed and getattr(context, 'job_queue', None):
+        context.job_queue.run_once(
+            _daily_sync_retry_job,
+            when=_DAILY_RETRY_DELAYS[0],
+            data={
+                'day': day_str,
+                'prev_total': rep['total'],
+                'prev_pay': rep['pay'],
+                'is_payday': is_payday,
+                'start_s': start_s,
+                'end_s': end_s,
+                'attempt': 0,
+            },
+            name=f'daily_sync_retry_{day_str}',
+        )
 
 
 BOT_TITLE = 'Автомойка • Учёт смен и ЗП'
