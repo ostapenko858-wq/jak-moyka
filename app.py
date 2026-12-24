@@ -280,7 +280,9 @@ TABLE_HEADER_ALIASES = {
 
 def _detect_table_columns(row_values):
     norm_cells = [' '.join(str(c).strip().lower().split()) if c is not None else '' for c in row_values]
-    if 'ставка' in norm_cells and ('к выплате' in norm_cells or '8%' in norm_cells):
+    if ('ставка' in norm_cells and ('к выплате' in norm_cells or '8%' in norm_cells)) or (
+        'всего за сутки' in norm_cells and 'смена 08-20' in norm_cells
+    ):
         raise ValueError('Это уже сформированный отчёт по зарплате, а не выгрузка платежей с терминалов.')
     col_map = {}
     for col_idx, text in enumerate(norm_cells):
@@ -706,7 +708,7 @@ def _resolve_day_employee(conn, day, has_payments, today_date):
 
 
 def _report_with_conn(conn, day, today_date=None):
-    date.fromisoformat(day)
+    target_date = date.fromisoformat(day)
     if today_date is None:
         today_date = datetime.now(TZ).date()
     start_ts = f'{day}T08:00:00'
@@ -714,6 +716,11 @@ def _report_with_conn(conn, day, today_date=None):
     rows = conn.execute(
         'SELECT post, method, amount FROM payments WHERE ts >= ? AND ts < ?',
         (start_ts, end_ts),
+    ).fetchall()
+    next_day = (target_date + timedelta(days=1)).isoformat()
+    full_rows = conn.execute(
+        'SELECT post, method, amount FROM payments WHERE ts >= ? AND ts < ?',
+        (f'{day}T00:00:00', f'{next_day}T00:00:00'),
     ).fetchall()
     employee, worked = _resolve_day_employee(conn, day, bool(rows), today_date)
     total = sum(r[2] for r in rows)
@@ -725,6 +732,9 @@ def _report_with_conn(conn, day, today_date=None):
     base = BASE_RATE_KOPECKS if (employee and worked) else 0
     bonus = effective_bonus if (employee and worked) else 0
     pay = base + bonus
+    full_day_total = sum(r[2] for r in full_rows)
+    full_day_refunds = sum(r[2] for r in full_rows if r[2] < 0)
+    full_day_refunds_count = sum(1 for r in full_rows if r[2] < 0)
     return {
         'day': day,
         'employee': employee if worked else (f'{employee} (план)' if employee else None),
@@ -738,6 +748,12 @@ def _report_with_conn(conn, day, today_date=None):
         'pay': pay,
         'posts': {p: sum(r[2] for r in rows if r[0] == p) for p in POSTS},
         'methods': {m: sum(r[2] for r in rows if r[1] == m) for m in METHODS},
+        'full_day_total': full_day_total,
+        'full_day_refunds': full_day_refunds,
+        'full_day_refunds_count': full_day_refunds_count,
+        'full_day_posts': {p: sum(r[2] for r in full_rows if r[0] == p) for p in POSTS},
+        'full_day_methods': {m: sum(r[2] for r in full_rows if r[1] == m) for m in METHODS},
+        'night_total': full_day_total - total,
     }
 
 
@@ -801,6 +817,34 @@ def daily_text(r):
         lines.append(f"✅ Зарплата за смену: {money(r['pay'])}")
     else:
         lines.append('⏳ Зарплата за смену: не рассчитана')
+
+    if 'full_day_total' in r:
+        full_posts = r.get('full_day_posts') or {}
+        full_methods = r.get('full_day_methods') or {}
+        night_total = r.get('night_total', r['full_day_total'] - r['total'])
+        lines.extend(
+            [
+                '',
+                sep,
+                f"📊 Полные сутки {r['day']}  |  00:00–24:00 МСК",
+                'Посты (за сутки):',
+                *[f"  {POST_LABELS[p]}: {money(full_posts.get(p, 0))}" for p in POSTS],
+                '',
+                'Способы оплаты (за сутки):',
+                *[f"  {METHOD_ICONS[m]}: {money(full_methods.get(m, 0))}" for m in METHODS],
+            ]
+        )
+        if r.get('full_day_refunds_count', 0) > 0:
+            lines.append(
+                f"  ↩️ Возвраты за сутки: {money(r['full_day_refunds'])} ({r['full_day_refunds_count']} шт.)"
+            )
+        lines.extend(
+            [
+                sep,
+                f"💰 Выручка за сутки (всего): {money(r['full_day_total'])}",
+                f"🌙 Из них ночных (20:00–08:00): {money(night_total)}",
+            ]
+        )
     return '\n'.join(lines)
 
 
@@ -847,6 +891,25 @@ def period_summary_text(start, end, reports=None):
     if unassigned_days > 0:
         lines.append(
             f"\n⚠️ Смен с выручкой без сотрудника: {unassigned_days} ({money(unassigned_revenue)})"
+        )
+    if reports and 'full_day_total' in reports[0]:
+        full_total = sum(r['full_day_total'] for r in reports)
+        night_total = sum(r.get('night_total', 0) for r in reports)
+        robots_total = sum((r.get('full_day_posts') or {}).get('R1', 0) + (r.get('full_day_posts') or {}).get('R2', 0) for r in reports)
+        mso_total = sum(
+            (r.get('full_day_posts') or {}).get('S1', 0)
+            + (r.get('full_day_posts') or {}).get('S2', 0)
+            + (r.get('full_day_posts') or {}).get('S3', 0)
+            for r in reports
+        )
+        lines.extend(
+            [
+                sep,
+                '📊 Полная выручка за сутки (00:00–24:00):',
+                f'  🤖 Роботы (R1+R2): {money(robots_total)}',
+                f'  🚿 МСО (S1–S3): {money(mso_total)}',
+                f'  💰 Всего за период: {money(full_total)} (ночных: {money(night_total)})',
+            ]
         )
     return '\n'.join(lines)
 
@@ -921,6 +984,38 @@ def export(start, end):
             ]
         )
 
+    # Лист "Сутки (00-24)" — полная выручка комплекса за сутки по всем постам и способам оплаты
+    f = w.create_sheet('Сутки (00-24)')
+    headers_full = [
+        'Дата',
+        'Всего за сутки',
+        'Смена 08-20',
+        'Ночь 20-08',
+        'Возвраты',
+        *POSTS,
+        'Наличные',
+        'Карта',
+        'QR',
+    ]
+    f.append(headers_full)
+    full_col_sums = [0] * (len(headers_full) - 1)
+    for r in reports:
+        f_posts = r.get('full_day_posts') or {p: 0 for p in POSTS}
+        f_methods = r.get('full_day_methods') or {m: 0 for m in METHODS}
+        full_numeric_kopecks = [
+            r['full_day_total'],
+            r['total'],
+            r['night_total'],
+            r['full_day_refunds'],
+            *[f_posts[p] for p in POSTS],
+            *[f_methods[m] for m in METHODS],
+        ]
+        for i, val in enumerate(full_numeric_kopecks):
+            full_col_sums[i] += val
+        f.append([r['day'], *[kopecks_to_rub(v) for v in full_numeric_kopecks]])
+    full_total_row_idx = f.max_row + 1
+    f.append(['ИТОГО', *[kopecks_to_rub(v) for v in full_col_sums]])
+
     header_font = Font(bold=True, color='FFFFFF')
     header_fill = PatternFill('solid', fgColor='24465A')
     total_font = Font(bold=True)
@@ -956,6 +1051,23 @@ def export(start, end):
     for col in t.columns:
         letter = col[0].column_letter
         t.column_dimensions[letter].width = 24 if letter == 'A' else 18
+
+    # Оформление листа "Сутки (00-24)"
+    f.freeze_panes = 'B2'
+    f.auto_filter.ref = f'A1:M{max(1, full_total_row_idx - 1)}'
+    for cell in f[1]:
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal='center')
+    for row in f.iter_rows(min_row=2, max_row=full_total_row_idx, min_col=2, max_col=13):
+        for cell in row:
+            cell.number_format = MONEY_FORMAT
+    for cell in f[full_total_row_idx]:
+        cell.font = total_font
+        cell.fill = total_fill
+    for col in f.columns:
+        letter = col[0].column_letter
+        f.column_dimensions[letter].width = 16
 
     buf = io.BytesIO()
     w.save(buf)

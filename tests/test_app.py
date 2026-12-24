@@ -133,7 +133,7 @@ class CarwashMvpTestCase(unittest.TestCase):
         app.shift('2026-12-07', '=Иван')
         buf = app.export('2026-12-07', '2026-12-08')
         wb = load_workbook(buf)
-        self.assertEqual(wb.sheetnames, ['Смены', 'Итоги'])
+        self.assertEqual(wb.sheetnames, ['Смены', 'Итоги', 'Сутки (00-24)'])
 
         ws_shifts = wb['Смены']
         self.assertEqual(ws_shifts['B2'].value, "'=Иван")
@@ -148,6 +148,12 @@ class CarwashMvpTestCase(unittest.TestCase):
         self.assertEqual(ws_totals['A2'].value, "'=Иван")
         self.assertEqual(ws_totals['B2'].value, 1)
         self.assertEqual(ws_totals['F2'].value, 4160.0)
+
+        ws_full = wb['Сутки (00-24)']
+        self.assertEqual(ws_full['A2'].value, '2026-12-07')
+        self.assertEqual(ws_full['C2'].value, 27000.0)  # Смена 08-20
+        self.assertGreaterEqual(ws_full['B2'].value, ws_full['C2'].value)  # Всего за сутки >= смены
+        self.assertEqual(ws_full['A4'].value, 'ИТОГО')
 
     def test_xlsx_cabinet_import_bonuses_dedup_and_self_report_guard(self):
         from datetime import datetime, time as dt_time

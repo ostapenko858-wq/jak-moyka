@@ -42,6 +42,9 @@ BTN_HELP = 'ℹ️ Помощь'
 _ACCESS_REQUEST_COOLDOWN = {}  # chat_id -> monotonic timestamp
 _PENDING_USER_LABELS = {}  # chat_id -> suggested display label
 _TAXCOM_SYNC_LOCK = None
+_TAXCOM_LAST_ERROR = None  # последняя ошибка фоновой синхронизации
+_TAXCOM_LAST_ALERT_TS = 0.0  # monotonic timestamp последнего алерта админу
+_TAXCOM_ALERT_COOLDOWN_SECONDS = 3 * 3600  # повтор одинаковой ошибки не чаще раза в 3 часа
 
 
 async def _run_taxcom_sync_locked(days=3, start_day=None, end_day=None):
@@ -90,17 +93,17 @@ def _is_owner(update):
 
 
 def _main_menu(is_admin=False):
-    bottom_row = [KeyboardButton(BTN_EXCEL), KeyboardButton(BTN_USERS), KeyboardButton(BTN_HELP)] if is_admin else [
-        KeyboardButton(BTN_EXCEL),
-        KeyboardButton(BTN_HELP),
-    ]
-    return ReplyKeyboardMarkup(
-        [
+    if is_admin:
+        rows = [
             [KeyboardButton(BTN_TODAY), KeyboardButton(BTN_SYNC), KeyboardButton(BTN_EMPLOYEES)],
-            bottom_row,
-        ],
-        resize_keyboard=True,
-    )
+            [KeyboardButton(BTN_EXCEL), KeyboardButton(BTN_USERS), KeyboardButton(BTN_HELP)],
+        ]
+    else:
+        rows = [
+            [KeyboardButton(BTN_TODAY), KeyboardButton(BTN_EMPLOYEES)],
+            [KeyboardButton(BTN_EXCEL), KeyboardButton(BTN_HELP)],
+        ]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
 def _menu_for(update):
@@ -179,17 +182,19 @@ def _users_status_text_and_keyboard():
 
 def _welcome_text(is_admin=False):
     admin_block = (
-        '\nУправление доступом (для администратора):\n'
+        '\nКоманды администратора:\n'
+        '/sync [дней] — загрузить свежие чеки из Такском-ОФД (автосбор каждые 30 мин)\n'
         '/users — список подключённых пользователей\n'
         '/add_user ID Имя — добавить владельца мойки по Chat ID\n'
         '/remove_user ID — отключить пользователя\n'
+        '/clear_payments — очистить загруженные платежи\n'
+        '/id — показать ваш Chat ID\n'
     ) if is_admin else ''
     return (
-        'Учёт смен автомойки и расчёт ЗП (08:00–20:00 МСК)\n'
-        'Формула: 2 000 ₽ (несгораемая ставка) + 8% от выручки смены.\n\n'
+        'Учёт смен автомойки и расчёт ЗП (смена 08:00–20:00 МСК + полные сутки 00:00–24:00)\n'
+        'Формула ЗП: 2 000 ₽ (несгораемая ставка) + 8% от выручки смены.\n\n'
         'Команды:\n'
-        '/today — отчёт и зарплата за сегодня\n'
-        '/sync [дней] — загрузить свежие чеки из Такском-ОФД (по умолчанию за 3 дня; автосбор каждые 30 мин)\n'
+        '/today — отчёт за сегодня (смена + полные сутки по постам)\n'
         '/report YYYY-MM-DD — отчёт за выбранную дату\n'
         '/employees — список сотрудников и быстрые кнопки смен\n'
         '/add_employee Имя — добавить сотрудника (1-го или 2-го сменщика)\n'
@@ -200,10 +205,8 @@ def _welcome_text(is_admin=False):
         '/unshift [YYYY-MM-DD] — вернуть день к основному сотруднику\n'
         '/excel — Excel и итог за текущий расчётный период (1–15 или 16–конец)\n'
         '/excel YYYY-MM-DD YYYY-MM-DD — Excel за произвольный период\n'
-        '/clear_payments — очистить загруженные платежи\n'
-        '/id — показать ваш Chat ID\n'
         f'{admin_block}\n'
-        '📎 Чтобы загрузить платежи, просто отправьте в этот чат файл выгрузки .xlsx или .csv.'
+        '📎 Чтобы загрузить платежи вручную, отправьте в этот чат файл выгрузки .xlsx или .csv.'
     )
 
 
@@ -498,7 +501,7 @@ async def callback_router(update, context):
 
 async def clear_payments_cmd(update, context):
     msg = update.effective_message
-    if not msg or not _is_owner(update):
+    if not msg or not _is_admin(update):
         return
     deleted = clear_payments()
     await msg.reply_text(f'🧹 База платежей очищена (удалено записей: {deleted}).', reply_markup=_menu_for(update))
@@ -527,7 +530,7 @@ async def excel_cmd(update, context):
 
 async def sync_cmd(update, context):
     msg = update.effective_message
-    if not msg or not _is_owner(update):
+    if not msg or not _is_admin(update):
         return
     if not is_taxcom_configured():
         await msg.reply_text(
@@ -580,7 +583,7 @@ async def menu_text_handler(update, context):
     txt = (msg.text or '').strip()
     if txt == BTN_TODAY:
         await today_cmd(update, context)
-    elif txt == BTN_SYNC:
+    elif txt == BTN_SYNC and _is_admin(update):
         context.args = []
         await sync_cmd(update, context)
     elif txt == BTN_EMPLOYEES:
@@ -644,7 +647,21 @@ async def file_upload_handler(update, context):
     await msg.reply_text('\n'.join(lines), reply_markup=_menu_for(update))
 
 
+def _is_taxcom_auth_error(exc):
+    msg = str(exc or '')
+    return ('HTTP 401' in msg) or ('2108' in msg) or ('Ошибка авторизации Такском' in msg)
+
+
+async def _notify_admins(bot_obj, text):
+    for aid in _admin_chat_ids():
+        try:
+            await bot_obj.send_message(aid, text)
+        except Exception as exc:
+            print(f'Ошибка отправки уведомления администратору {aid}: {exc}', flush=True)
+
+
 async def taxcom_sync_job(context):
+    global _TAXCOM_LAST_ERROR, _TAXCOM_LAST_ALERT_TS
     if not is_taxcom_configured():
         return
     try:
@@ -653,8 +670,33 @@ async def taxcom_sync_job(context):
             f"Автосинхронизация Такском OK: чеков={res['receipts_seen']}, новых оплат={res['new_payments']}",
             flush=True,
         )
+        if _TAXCOM_LAST_ERROR is not None:
+            _TAXCOM_LAST_ERROR = None
+            _TAXCOM_LAST_ALERT_TS = 0.0
+            await _notify_admins(
+                context.bot,
+                f"✅ Автосинхронизация Такском-ОФД восстановлена (чеков: {res['receipts_seen']}, новых оплат: {res['new_payments']}).",
+            )
     except Exception as exc:
-        print(f'Ошибка автосинхронизации Такском: {exc}', flush=True)
+        err_text = str(exc)
+        print(f'Ошибка автосинхронизации Такском: {err_text}', flush=True)
+        now_mono = time_mod.monotonic()
+        should_alert = (
+            _TAXCOM_LAST_ERROR != err_text
+            or (now_mono - _TAXCOM_LAST_ALERT_TS) >= _TAXCOM_ALERT_COOLDOWN_SECONDS
+        )
+        if should_alert:
+            _TAXCOM_LAST_ERROR = err_text
+            _TAXCOM_LAST_ALERT_TS = now_mono
+            hint = (
+                '\n\n🔑 Проверьте вход на lk-ofd.taxcom.ru и обновите TAXCOM_PASSWORD в Railway.'
+                if _is_taxcom_auth_error(exc)
+                else ''
+            )
+            await _notify_admins(
+                context.bot,
+                f'⚠️ Ошибка фоновой синхронизации Такском-ОФД:\n{err_text}{hint}',
+            )
 
 
 _DAILY_RETRY_DELAYS = (300, 600, 900, 1800)  # 5, 10, 15, 30 мин
@@ -667,6 +709,8 @@ async def _sync_with_retry(days=2, attempts=2, delay_seconds=20.0):
             return await _run_taxcom_sync_locked(days=days)
         except Exception as exc:
             last_exc = exc
+            if _is_taxcom_auth_error(exc):
+                raise
             if idx + 1 < attempts and delay_seconds > 0:
                 await asyncio.sleep(delay_seconds)
     raise last_exc
@@ -682,11 +726,14 @@ async def _daily_sync_retry_job(context):
     recipients = _authorized_chat_ids()
     if not recipients or not is_taxcom_configured():
         return
+    admin_ids = set(_admin_chat_ids())
 
     try:
         await _run_taxcom_sync_locked(days=2)
     except Exception as exc:
         print(f'Отложенная дозагрузка Такском за {day_str} (попытка {attempt + 1}) не удалась: {exc}', flush=True)
+        if _is_taxcom_auth_error(exc):
+            return
         next_attempt = attempt + 1
         if next_attempt < len(_DAILY_RETRY_DELAYS) and getattr(context, 'job_queue', None):
             next_data = dict(data, attempt=next_attempt)
@@ -701,33 +748,47 @@ async def _daily_sync_retry_job(context):
     new_rep = report(day_str)
     prev_total = data.get('prev_total')
     prev_pay = data.get('prev_pay')
-    changed = (new_rep['total'] != prev_total) or (new_rep['pay'] != prev_pay)
+    prev_full_total = data.get('prev_full_total')
+    changed = (
+        (new_rep['total'] != prev_total)
+        or (new_rep['pay'] != prev_pay)
+        or (prev_full_total is not None and new_rep.get('full_day_total') != prev_full_total)
+    )
     is_payday = bool(data.get('is_payday'))
     start_s = data.get('start_s')
     end_s = data.get('end_s')
 
     if changed:
-        msg_text = (
+        admin_msg_text = (
             f'✅ Связь с Такском-ОФД восстановлена — уточнённый отчёт за {day_str} (догружены последние чеки):\n\n'
+            + daily_text(new_rep)
+        )
+        owner_msg_text = (
+            f'🔄 Обновлённый отчёт за {day_str} (поступили последние чеки):\n\n'
             + daily_text(new_rep)
         )
         reports = period(start_s, end_s) if (is_payday and start_s and end_s) else None
         summary_msg = (
-            f'✅ Обновлённый итог за период {start_s} — {end_s} после дозагрузки чеков:\n\n'
+            f'✅ Обновлённый итог за период {start_s} — {end_s}:\n\n'
             + period_summary_text(start_s, end_s, reports)
             if reports is not None
             else None
         )
     else:
-        msg_text = (
+        admin_msg_text = (
             f'✅ Связь с Такском-ОФД восстановлена. Новых чеков за смену {day_str} не поступило — '
             f'предыдущий отчёт актуален.'
         )
+        owner_msg_text = None
         summary_msg = None
 
     for chat_id in recipients:
+        is_adm = chat_id in admin_ids
+        text_to_send = admin_msg_text if is_adm else owner_msg_text
+        if not text_to_send:
+            continue
         try:
-            await context.bot.send_message(chat_id, msg_text)
+            await context.bot.send_message(chat_id, text_to_send)
             if changed and summary_msg is not None:
                 await context.bot.send_message(chat_id, summary_msg)
                 await context.bot.send_document(
@@ -743,23 +804,33 @@ async def daily_job(context):
     recipients = _authorized_chat_ids()
     if not recipients:
         return
+    admin_ids = set(_admin_chat_ids())
     sync_warning = ''
     sync_failed = False
+    auth_failed = False
     if is_taxcom_configured():
         try:
             await _sync_with_retry(days=2, attempts=2, delay_seconds=20.0)
         except Exception as exc:
             sync_failed = True
+            auth_failed = _is_taxcom_auth_error(exc)
             print(f'Ошибка синхронизации Такском перед ежедневным отчётом: {exc}', flush=True)
-            sync_warning = (
-                f'\n\n⚠️ Не удалось обновить чеки из Такском перед отчётом: {exc}\n'
-                f'Бот автоматически повторит дозагрузку и пришлёт уточнённый отчёт, как только Такском ответит.'
-            )
+            if auth_failed:
+                sync_warning = (
+                    f'\n\n⚠️ Не удалось обновить чеки из Такском перед отчётом: {exc}\n'
+                    f'🔑 Проверьте вход на lk-ofd.taxcom.ru и обновите TAXCOM_PASSWORD в Railway.'
+                )
+            else:
+                sync_warning = (
+                    f'\n\n⚠️ Не удалось обновить чеки из Такском перед отчётом: {exc}\n'
+                    f'Бот автоматически повторит дозагрузку и пришлёт уточнённый отчёт, как только Такском ответит.'
+                )
 
     d = datetime.now(TZ).date()
     day_str = str(d)
     rep = report(day_str)
-    day_msg = daily_text(rep) + sync_warning
+    base_day_msg = daily_text(rep)
+    admin_day_msg = base_day_msg + sync_warning
     is_payday = d.day == 15 or (d + timedelta(days=1)).month != d.month
     start_s = str(d.replace(day=1 if d.day == 15 else 16))
     end_s = day_str
@@ -768,7 +839,7 @@ async def daily_job(context):
 
     for chat_id in recipients:
         try:
-            await context.bot.send_message(chat_id, day_msg)
+            await context.bot.send_message(chat_id, admin_day_msg if chat_id in admin_ids else base_day_msg)
             if is_payday:
                 await context.bot.send_message(chat_id, summary_msg)
                 await context.bot.send_document(
@@ -779,7 +850,7 @@ async def daily_job(context):
         except Exception as exc:
             print(f'Ошибка отправки автоотчёта пользователю {chat_id}: {exc}', flush=True)
 
-    if sync_failed and getattr(context, 'job_queue', None):
+    if sync_failed and not auth_failed and getattr(context, 'job_queue', None):
         context.job_queue.run_once(
             _daily_sync_retry_job,
             when=_DAILY_RETRY_DELAYS[0],
@@ -787,6 +858,7 @@ async def daily_job(context):
                 'day': day_str,
                 'prev_total': rep['total'],
                 'prev_pay': rep['pay'],
+                'prev_full_total': rep.get('full_day_total'),
                 'is_payday': is_payday,
                 'start_s': start_s,
                 'end_s': end_s,

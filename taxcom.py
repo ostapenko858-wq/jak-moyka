@@ -433,14 +433,13 @@ def sync_taxcom(days=3, start_day=None, end_day=None, client=None):
                         skipped_non_cash += 1
                         continue
 
-                    in_shift = dt_time(8, 0) <= dt_val.time() < dt_time(20, 0)
-                    if role == 'SELF' and in_shift and (fn, fd) not in cached_automates and (fn, fd) not in missing_self_seen:
+                    if role == 'SELF' and (fn, fd) not in cached_automates and (fn, fd) not in missing_self_seen:
                         missing_self_seen.add((fn, fd))
                         missing_self_docs.append((fn, fd))
 
                     raw_entries.append((fn, fd, role, dt_val, sign, cash_kop, ecash_kop))
 
-        # Параллельно догружаем тег 1036 (номер поста МСО) только для новых дневных чеков общей кассы
+        # Параллельно догружаем тег 1036 (номер поста МСО) для новых чеков общей кассы (дневных и ночных)
         if missing_self_docs:
             def _fetch_automate(pair):
                 _fn, _fd = pair

@@ -121,17 +121,21 @@ class TaxcomIntegrationTestCase(unittest.TestCase):
         self.assertEqual(res1['in_shift'], 6)
         self.assertEqual(res1['night'], 1)
         self.assertEqual(res1['refunds'], 1)
-        # DocumentInfo запрашивается ТОЛЬКО для 2 дневных чеков общей кассы МСО (ночной и R1/R2 пропускаются)
-        self.assertEqual(res1['doc_info_calls'], 2)
-        self.assertEqual(len(client.doc_info_calls), 2)
+        # DocumentInfo запрашивается для всех 3 чеков общей кассы МСО (дневных и ночного, чтобы суточный отчёт был точен по постам)
+        self.assertEqual(res1['doc_info_calls'], 3)
+        self.assertEqual(len(client.doc_info_calls), 3)
 
         rep = app.report('2026-12-16')
         # В смену 08:00–20:00: R1 = 300-100 = 200 ₽, R2 = 200+400 = 600 ₽, МСО = 150+250 = 400 ₽ -> Итого 1200 ₽
         self.assertEqual(rep['total'], 120_000)
+        # Полные сутки 00:00–24:00: смена 1200 ₽ + ночной МСО 100 ₽ = 1300 ₽
+        self.assertEqual(rep['full_day_total'], 130_000)
+        self.assertEqual(rep['night_total'], 10_000)
         self.assertEqual(rep['refunds'], -10_000)
         self.assertEqual(rep['posts']['R1'], 20_000)
         self.assertEqual(rep['posts']['R2'], 60_000)
         self.assertEqual(rep['posts']['S1'] + rep['posts']['S2'] + rep['posts']['S3'], 40_000)
+        self.assertEqual(rep['full_day_posts']['S1'] + rep['full_day_posts']['S2'] + rep['full_day_posts']['S3'], 50_000)
         self.assertEqual(rep['methods']['cash'], 45_000)  # 200 (R2) + 250 (МСО)
         self.assertEqual(rep['methods']['card'], 75_000)  # 300 - 100 (R1) + 400 (R2) + 150 (МСО)
         # ЗП: 2000 + 8% от 1200 (96) = 2096 ₽
@@ -141,7 +145,7 @@ class TaxcomIntegrationTestCase(unittest.TestCase):
         res2 = taxcom.sync_taxcom(start_day='2026-12-16', end_day='2026-12-16', client=client)
         self.assertEqual(res2['new_payments'], 0)
         self.assertEqual(res2['doc_info_calls'], 0)
-        self.assertEqual(len(client.doc_info_calls), 2)
+        self.assertEqual(len(client.doc_info_calls), 3)
 
         # Переопределение TAXCOM_AUTOMATE_MAP обновляет посты S1/S2 без повторных вызовов DocumentInfo
         os.environ['TAXCOM_AUTOMATE_MAP'] = 'd3be:S2,9ec9:S3'
@@ -151,6 +155,7 @@ class TaxcomIntegrationTestCase(unittest.TestCase):
         self.assertEqual(rep3['posts']['S2'], 15_000)
         self.assertEqual(rep3['posts']['S3'], 25_000)
         self.assertEqual(rep3['posts']['S1'], 0)
+        self.assertEqual(rep3['full_day_posts']['S3'], 35_000)  # 250 день + 100 ночь (9ec9 -> S3)
 
     def test_kkt_role_fallback_on_fn_replacement(self):
         self.assertEqual(taxcom.resolve_kkt_role('9999999999999999', '193/21.07.25 ЗН 52 1', {}), 'R1')
@@ -230,14 +235,60 @@ class TaxcomIntegrationTestCase(unittest.TestCase):
         with patch.object(bot, '_admin_chat_ids', return_value=[]), \
              patch.object(bot, 'is_taxcom_configured', return_value=True), \
              patch.object(bot, '_run_taxcom_sync_locked', side_effect=fake_sync_adds_receipt):
-            asyncio.run(bot._daily_sync_retry_job(fake_context))
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(bot._daily_sync_retry_job(fake_context))
+            finally:
+                loop.close()
 
         self.assertEqual(len(sent_messages), 1)
         cid, text = sent_messages[0]
         self.assertEqual(cid, 111222)
-        self.assertIn('уточнённый отчёт', text)
+        self.assertIn('Обновлённый отчёт', text)
         # Выручка выросла на 1125 ₽ -> ЗП выросла на 90 ₽ (с 2080 до 2170 ₽)
         self.assertIn('2 170.00', text)
+        self.assertIn('Полные сутки', text)
+
+    def test_admin_vs_owner_menu_and_error_visibility(self):
+        admin_kb = bot._main_menu(is_admin=True).keyboard
+        owner_kb = bot._main_menu(is_admin=False).keyboard
+        admin_btns = {b.text for row in admin_kb for b in row}
+        owner_btns = {b.text for row in owner_kb for b in row}
+
+        self.assertIn(bot.BTN_SYNC, admin_btns)
+        self.assertIn(bot.BTN_USERS, admin_btns)
+        self.assertNotIn(bot.BTN_SYNC, owner_btns)
+        self.assertNotIn(bot.BTN_USERS, owner_btns)
+        self.assertIn(bot.BTN_EXCEL, owner_btns)
+        self.assertIn(bot.BTN_TODAY, owner_btns)
+
+        # При ошибке Такском в daily_job предупреждение получает только админ (999), владелец (111222) — чистый отчёт
+        app.set_default_employee('Иван', since_day='2026-12-01')
+        app.add_bot_user(111222, 'Владелец')
+        sent = {}
+
+        async def fake_send(chat_id, text):
+            sent[chat_id] = text
+
+        fake_context = SimpleNamespace(
+            bot=SimpleNamespace(send_message=fake_send, send_document=AsyncMock()),
+            job_queue=SimpleNamespace(run_once=lambda *a, **kw: None),
+        )
+        with patch.object(bot, '_admin_chat_ids', return_value=[999]), \
+             patch.object(bot, 'is_taxcom_configured', return_value=True), \
+             patch.object(bot, '_sync_with_retry', side_effect=taxcom.TaxcomError('Ошибка авторизации Такском (HTTP 401)')):
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(bot.daily_job(fake_context))
+            finally:
+                loop.close()
+
+        self.assertIn(999, sent)
+        self.assertIn(111222, sent)
+        self.assertIn('HTTP 401', sent[999])
+        self.assertNotIn('HTTP 401', sent[111222])
+        self.assertNotIn('Не удалось обновить чеки', sent[111222])
+        self.assertIn('Полные сутки', sent[111222])
 
 
 if __name__ == '__main__':
